@@ -2105,8 +2105,8 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
           const banner = document.createElement('div');
           banner.className = 'alert-banner';
           banner.innerHTML = `
-            <div class="alert-title">⚠️ ${dp.severity}: ${dp.risk}</div>
-            <div class="alert-body">${dp.impact} <strong>Fix:</strong> ${dp.fix}</div>
+            <div class="alert-title">⚠️ ${escapeHtml(dp.severity)}: ${escapeHtml(dp.risk)}</div>
+            <div class="alert-body">${escapeHtml(dp.impact)} <strong>Fix:</strong> ${escapeHtml(dp.fix)}</div>
           `;
           dpBox.appendChild(banner);
         });
@@ -2127,7 +2127,7 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
           itemsHtml += `
             <div class="finding-item">
               <div class="finding-header">
-                <span class="finding-name">${item.name}</span>
+                <span class="finding-name">${escapeHtml(item.name)}</span>
                 <span class="status-badge ${badgeClass}">${item.status} (${item.points}/${item.max_points} pts)</span>
               </div>
               <div class="finding-desc">${item.message}</div>
@@ -2139,7 +2139,7 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
         card.innerHTML = `
           <div class="card-header">
             <div>
-              <h3 style="font-size: 15px; font-weight: 600;">${catName}</h3>
+              <h3 style="font-size: 15px; font-weight: 600;">${escapeHtml(catName)}</h3>
               <p class="card-desc">Score: ${catData.score} / ${catData.max} pts</p>
             </div>
           </div>
@@ -2385,13 +2385,13 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
         const card = document.createElement('div');
         card.className = 'cb-card';
         card.innerHTML = `
-          <div style="font-weight: 600; font-size: 13px; text-transform: capitalize; margin-bottom: 6px;">${simName}</div>
-          <div class="cb-preview-swatch" style="background-color: ${sData.bg}; color: ${sData.fg}; border: 1px solid var(--border);">
+          <div style="font-weight: 600; font-size: 13px; text-transform: capitalize; margin-bottom: 6px;">${escapeHtml(simName)}</div>
+          <div class="cb-preview-swatch" style="background-color: ${escapeHtml(sData.bg)}; color: ${escapeHtml(sData.fg)}; border: 1px solid var(--border);">
             ${ratioFormatted} Contrast
           </div>
           <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-secondary); margin-top: 4px;">
-            <span>FG: ${sData.fg}</span>
-            <span>BG: ${sData.bg}</span>
+            <span>FG: ${escapeHtml(sData.fg)}</span>
+            <span>BG: ${escapeHtml(sData.bg)}</span>
             <span style="font-weight: 600; color: ${sData.aa ? 'var(--g-green)' : 'var(--g-red)'};">${sData.aa ? 'AA Pass' : 'AA Fail'}</span>
           </div>
         `;
@@ -2510,10 +2510,10 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
       const sansBox = document.getElementById('ssl-sans-container');
       if (sansBox) {
         sansBox.innerHTML = `
-          <span class="san-tag">${host}</span>
-          <span class="san-tag">*.${host}</span>
-          <span class="san-tag">api.${host}</span>
-          <span class="san-tag">auth.${host}</span>
+          <span class="san-tag">${escapeHtml(host)}</span>
+          <span class="san-tag">*.${escapeHtml(host)}</span>
+          <span class="san-tag">api.${escapeHtml(host)}</span>
+          <span class="san-tag">auth.${escapeHtml(host)}</span>
         `;
       }
     }

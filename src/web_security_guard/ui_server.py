@@ -1283,8 +1283,138 @@ class MCPEngine:
 # HTTP Request Handler for Google Security Studio
 # ==============================================================================
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# Max JSON request body: 1 MiB. Anything larger is a 413, never read fully.
+_MAX_JSON_BODY = 1_048_576
+
+# Sensitive filesystem locations the HTTP patch endpoint must never touch.
+_SENSITIVE_PREFIXES = (
+    "/", "/etc", "/root", "/proc", "/sys", "/dev", "/run", "/var",
+    "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+)
+
+
+class _BadInput(ValueError):
+    """Malformed user input that must surface as HTTP 400 (never 500)."""
+
+
+def _is_trusted_host(value):
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _safe_rel(raw):
+    """Request path -> safe relative path; '' if it tries to climb out."""
+    rel = urllib.parse.unquote(str(raw or "")).replace(chr(92), "/").lstrip("/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or ":" in (parts[0] if parts else ""):
+        return ""
+    return "/".join(parts)
+
+
+def _clamp_num(value, cast, default, lo, hi, name):
+    """Coerce a JSON/query scalar into [lo, hi]; garbage raises _BadInput."""
+    if value is None:
+        return default
+    try:
+        num = cast(value)
+    except (TypeError, ValueError):
+        raise _BadInput("field '%s' must be numeric" % name)
+    if isinstance(num, float) and (num != num or num in (float("inf"), float("-inf"))):
+        raise _BadInput("field '%s' must be numeric" % name)
+    return max(lo, min(hi, num))
+
+
+def _is_http_url(value):
+    try:
+        u = urllib.parse.urlparse(str(value or "").strip())
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and bool(u.hostname)
+
+
+def _resolve_project_dir(raw):
+    """Canonicalize a patch target; refuse sensitive system locations."""
+    import os as _os
+    p = _os.path.abspath(str(raw or ".").strip() or ".")
+    home = _os.path.expanduser("~")
+    blocked = list(_SENSITIVE_PREFIXES) + [
+        _os.path.join(home, ".ssh"), _os.path.join(home, ".gnupg"),
+    ]
+    if p == "/":
+        raise _BadInput("refusing to patch sensitive location: %s" % p)
+    for b in blocked:
+        if b != "/" and (p == b or p.startswith(b.rstrip("/") + "/")):
+            raise _BadInput("refusing to patch sensitive location: %s" % p)
+    if not _os.path.isdir(p):
+        raise _BadInput("project_dir is not a directory: %s" % p)
+    return p
+
+
 class SecurityStudioHandler(SimpleHTTPRequestHandler):
     """Zero-dependency HTTP request handler for Web Security Guard Studio."""
+
+    server_version = "WebSecGuard"
+
+    def end_headers(self):
+        # Hardened on every response. No X-Frame-Options on purpose: it cannot
+        # express an allowlist and SAMEORIGIN would break the first-party
+        # Studio embed on :3000; the CSP frame-ancestors allowlist is the policy.
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # app logic (audited: no eval, no remote code, scripts same-origin).
+        # Google Fonts allowlisted for Space Grotesk / Syne / Roboto Mono.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'"
+        )
+        super().end_headers()
+
+    def _deny_non_loopback_host(self):
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def _deny_evil_origin(self):
+        """Reject cross-origin browser POSTs with JSON 403."""
+        if not _is_local_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
 
     def __init__(self, *args, public_dir: Optional[Path] = None, **kwargs):
         if public_dir:
@@ -1308,18 +1438,42 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json_body(self):
+        # Raises _BadInput (ValueError): oversize -> 413, malformed -> 400.
+        try:
+            content_length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        if content_length < 0:
+            content_length = 0
+        if content_length > _MAX_JSON_BODY:
+            raise _BadInput("Request body too large (max 1 MiB)")
+        if content_length == 0:
+            return {}
+        try:
+            raw_body = self.rfile.read(content_length).decode("utf-8")
+            body = json.loads(raw_body.strip() or "{}")
+        except (UnicodeDecodeError, ValueError):
+            raise _BadInput("Malformed JSON request body")
+        if not isinstance(body, dict):
+            raise _BadInput("JSON body must be an object")
+        return body
+
+
     def do_OPTIONS(self) -> None:
         """Handles CORS preflight requests."""
+        if self._deny_non_loopback_host():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
@@ -1330,107 +1484,169 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """Handles GET requests for UI and REST endpoints."""
-        parsed_url = urllib.parse.urlparse(self.path)
-        path = parsed_url.path.rstrip("/")
-        if not path:
-            path = "/"
-
-        if path in ("/health", "/api/health"):
-            self.send_json({"status": "ok", "version": "1.0.0", "service": "web-security-guard"})
+        if self._deny_non_loopback_host():
             return
+        try:
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path.rstrip("/")
+            if not path:
+                path = "/"
 
-        elif path == "/api/mcp/config":
-            self.send_json(MCPEngine.get_client_configs())
-            return
-
-        elif path == "/api/ssl/inspect":
-            query_params = urllib.parse.parse_qs(parsed_url.query)
-            target = (query_params.get("target") or query_params.get("domain") or query_params.get("url") or ["google.com"])[0]
-            port = int((query_params.get("port") or [443])[0])
-            self.send_json(SSLEngine.inspect_ssl(target, port=port))
-            return
-
-        elif path == "/api/isolation":
-            from web_security_guard.isolation_guard import audit_cross_origin_isolation
-            query_params = urllib.parse.parse_qs(parsed_url.query)
-            coop = (query_params.get("coop") or [None])[0]
-            coep = (query_params.get("coep") or [None])[0]
-            corp = (query_params.get("corp") or [None])[0]
-            headers = {}
-            if coop: headers["Cross-Origin-Opener-Policy"] = coop
-            if coep: headers["Cross-Origin-Embedder-Policy"] = coep
-            if corp: headers["Cross-Origin-Resource-Policy"] = corp
-            report = audit_cross_origin_isolation(headers=headers if headers else None)
-            self.send_json(report.to_dict())
-            return
-
-        elif path == "/api/export-zip":
-            zip_bytes = HardeningExporter.generate_zip_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", 'attachment; filename="web-security-guard-hardening.zip"')
-            self.send_header("Content-Length", str(len(zip_bytes)))
-            self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
-            self.end_headers()
-            self.wfile.write(zip_bytes)
-            return
-
-        elif path in ["", "/", "/index.html"]:
-            index_path = self.public_dir / "index.html"
-            if index_path.exists():
-                content = index_path.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                self.wfile.write(content)
-                return
-            else:
-                # Fallback minimal HTML if public/index.html is being prepared
-                fallback_html = b"""<!DOCTYPE html>
-<html>
-<head><title>Web Security Studio</title></head>
-<body><h1>Web Security Studio</h1><p>Running Web Security Guard 1.0.0</p></body>
-</html>"""
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(fallback_html)))
-                self.end_headers()
-                self.wfile.write(fallback_html)
+            if path in ("/health", "/api/health"):
+                self.send_json({"status": "ok", "version": "1.0.0", "service": "web-security-guard"})
                 return
 
-        # Attempt to serve static files from public directory
-        super().do_GET()
+            elif path == "/api/mcp/config":
+                self.send_json(MCPEngine.get_client_configs())
+                return
+
+            elif path == "/api/ssl/inspect":
+                query_params = urllib.parse.parse_qs(parsed_url.query)
+                target = (query_params.get("target") or query_params.get("domain") or query_params.get("url") or ["google.com"])[0]
+                port = _clamp_num((query_params.get("port") or [443])[0], int, 443, 1, 65535, "port")
+                self.send_json(SSLEngine.inspect_ssl(target, port=port))
+                return
+
+            elif path == "/api/isolation":
+                from web_security_guard.isolation_guard import audit_cross_origin_isolation
+                query_params = urllib.parse.parse_qs(parsed_url.query)
+                coop = (query_params.get("coop") or [None])[0]
+                coep = (query_params.get("coep") or [None])[0]
+                corp = (query_params.get("corp") or [None])[0]
+                headers = {}
+                if coop: headers["Cross-Origin-Opener-Policy"] = coop
+                if coep: headers["Cross-Origin-Embedder-Policy"] = coep
+                if corp: headers["Cross-Origin-Resource-Policy"] = corp
+                report = audit_cross_origin_isolation(headers=headers if headers else None)
+                self.send_json(report.to_dict())
+                return
+
+            elif path == "/api/export-zip":
+                zip_bytes = HardeningExporter.generate_zip_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", 'attachment; filename="web-security-guard-hardening.zip"')
+                self.send_header("Content-Length", str(len(zip_bytes)))
+                self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+                self.send_header("Vary", "Origin")
+                self.end_headers()
+                self.wfile.write(zip_bytes)
+                return
+
+            elif path in ["", "/", "/index.html"]:
+                index_path = self.public_dir / "index.html"
+                if index_path.exists():
+                    content = index_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+                else:
+                    # Fallback minimal HTML if public/index.html is being prepared
+                    fallback_html = b"""<!DOCTYPE html>
+    <html>
+    <head><title>Web Security Studio</title></head>
+    <body><h1>Web Security Studio</h1><p>Running Web Security Guard 1.0.0</p></body>
+    </html>"""
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(fallback_html)))
+                    self.end_headers()
+                    self.wfile.write(fallback_html)
+                    return
+
+            # Attempt to serve static files from public directory (traversal-safe:
+            # _safe_rel drops '..'/absolute/drive segments, resolve() enforces
+            # containment; no directory listings ever).
+            clean_rel = _safe_rel(path)
+            if clean_rel:
+                try:
+                    base = self.public_dir.resolve()
+                    candidate = (base / clean_rel).resolve()
+                    if str(candidate).startswith(str(base) + os.sep) and candidate.is_file():
+                        self._send_static_file(candidate)
+                        return
+                except (OSError, RuntimeError):
+                    pass
+            self.send_json({"error": "Not found"}, status=404)
+        except _BadInput as e:
+            self.send_json({"error": str(e)}, status=400)
+        except ValueError as e:
+            self.send_json({"error": "Invalid request: %s" % e}, status=400)
+
+
+    def _send_static_file(self, file_path) -> None:
+        """Send a static file with MIME type and hardening headers."""
+        import mimetypes
+        try:
+            data = Path(file_path).read_bytes()
+        except OSError:
+            self.send_json({"error": "Not found"}, status=404)
+            return
+        mime, _ = mimetypes.guess_type(str(file_path))
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_POST(self) -> None:
         """Handles POST API endpoints."""
 
-        if not _is_local_origin(self.headers.get("Origin")):
-
-            self.send_error(403, "Cross-origin request blocked")
-
+        if self._deny_non_loopback_host():
+            return
+        if self._deny_evil_origin():
             return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path.rstrip("/")
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
-
         try:
-            body = json.loads(post_data.decode("utf-8")) if post_data else {}
-        except Exception:
-            self.send_json({"error": "Invalid JSON in request body"}, status=400)
+            body = self._read_json_body()
+        except _BadInput as e:
+            self.send_json({"error": str(e)}, status=413 if "too large" in str(e) else 400)
+            return
+        except ValueError as e:
+            self.send_json({"error": str(e)}, status=400)
             return
 
+        try:
+            self._dispatch_post(path, body)
+        except _BadInput as e:
+            self.send_json({"error": str(e)}, status=400)
+        except ValueError as e:
+            self.send_json({"error": "Invalid request: %s" % e}, status=400)
+        except Exception as e:
+            print("[WARN] request failed: %s" % e)
+            self.send_json({"error": "Request failed"}, status=500)
+
+    def _dispatch_post(self, path, body):
+        """Route POST actions. Raises _BadInput on malformed user input."""
         if path == "/api/audit":
-            url = body.get("url", "").strip()
+            url = str(body.get("url") or "").strip()
             headers = body.get("headers")
             cookies = body.get("cookies")
+            if headers is not None and not isinstance(headers, dict):
+                self.send_json({"error": "field 'headers' must be an object"}, status=400)
+                return
+            if cookies is not None and not isinstance(cookies, (dict, list)):
+                self.send_json({"error": "field 'cookies' must be an object or list"}, status=400)
+                return
 
             if headers:
                 result = SecurityAuditEngine.audit_headers(headers, cookies, url)
             elif url:
+                if not _is_http_url(url):
+                    self.send_json({"error": "field 'url' must be an http(s) URL"}, status=400)
+                    return
                 result = SecurityAuditEngine.fetch_and_audit(url)
             else:
                 self.send_json({"error": "Missing 'url' or 'headers' parameter in request body."}, status=400)
@@ -1445,12 +1661,21 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
         elif path == "/api/sri/hash":
             content = body.get("content")
             url = body.get("url")
+            if content is not None and not isinstance(content, str):
+                self.send_json({"error": "field 'content' must be a string"}, status=400)
+                return
+            if url is not None and not _is_http_url(url):
+                self.send_json({"error": "field 'url' must be an http(s) URL"}, status=400)
+                return
             result = SRIEngine.hash_content_or_url(content=content, url=url)
             self.send_json(result)
 
         elif path == "/api/sri/inject":
             html = body.get("html", "")
-            algorithm = body.get("algorithm", "sha384")
+            if not isinstance(html, str):
+                self.send_json({"error": "field 'html' must be a string"}, status=400)
+                return
+            algorithm = str(body.get("algorithm", "sha384"))[:16]
             result = SRIEngine.inject_sri_into_html(html, algorithm=algorithm)
             self.send_json(result)
 
@@ -1479,7 +1704,8 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             if not target:
                 self.send_json({"error": "Missing 'target' or 'domain' parameter in request body."}, status=400)
                 return
-            port = int(body.get("port", 443))
+            port = _clamp_num(body.get("port", 443), int, 443, 1, 65535, "port")
+            target = str(target)
             self.send_json(SSLEngine.inspect_ssl(target, port=port))
 
         elif path == "/api/diff/compare":
@@ -1488,11 +1714,15 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             if not target_a or not target_b:
                 self.send_json({"error": "Missing 'target_a' or 'target_b' parameter in request body."}, status=400)
                 return
+            for _t in (target_a, target_b):
+                if not isinstance(_t, str) or not _is_http_url(_t):
+                    self.send_json({"error": "compare targets must be http(s) URLs"}, status=400)
+                    return
             self.send_json(PostureDiffEngine.compare(target_a, target_b))
 
         elif path == "/api/patch/apply":
-            project_dir = body.get("project_dir", ".")
-            platform = body.get("platform", "auto")
+            project_dir = _resolve_project_dir(body.get("project_dir", "."))
+            platform = str(body.get("platform", "auto"))[:32]
             dry_run = bool(body.get("dry_run", False))
             self.send_json(ProjectPatcherEngine.patch(project_dir, platform=platform, dry_run=dry_run))
 
@@ -1501,7 +1731,11 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             headers = body.get("headers")
             html_content = body.get("html_content")
             url = body.get("url")
+            url = str(url or "")
             if not headers and url:
+                if not _is_http_url(url):
+                    self.send_json({"error": "field 'url' must be an http(s) URL"}, status=400)
+                    return
                 try:
                     from web_security_guard.mcp_server import fetch_or_read_content
                     raw_content, resp_headers = fetch_or_read_content(url)
@@ -1517,8 +1751,12 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             from web_security_guard.secret_scanner import scan_secrets
             content = body.get("content")
             target = body.get("target") or body.get("url")
-            entropy = float(body.get("entropy", 2.5))
+            entropy = _clamp_num(body.get("entropy", 2.5), float, 2.5, 0.0, 8.0, "entropy")
+            target = str(target or "")
             if not content and target:
+                if not _is_http_url(target):
+                    self.send_json({"error": "fetch target must be an http(s) URL"}, status=400)
+                    return
                 try:
                     from web_security_guard.mcp_server import fetch_or_read_content
                     raw_content, _ = fetch_or_read_content(target)
@@ -1534,7 +1772,11 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             html_content = body.get("html") or body.get("html_content")
             target = body.get("target") or body.get("url")
             page_is_https = bool(body.get("page_is_https", True))
+            target = str(target or "")
             if not html_content and target:
+                if not _is_http_url(target):
+                    self.send_json({"error": "fetch target must be an http(s) URL"}, status=400)
+                    return
                 try:
                     from web_security_guard.mcp_server import fetch_or_read_content
                     raw_content, _ = fetch_or_read_content(target)
@@ -1554,6 +1796,7 @@ class SecurityStudioHandler(SimpleHTTPRequestHandler):
             self.send_header("Content-Disposition", 'attachment; filename="web-security-guard-hardening.zip"')
             self.send_header("Content-Length", str(len(zip_bytes)))
             self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+            self.send_header("Vary", "Origin")
             self.end_headers()
             self.wfile.write(zip_bytes)
 
@@ -1605,3 +1848,4 @@ if __name__ == "__main__":
     parser.add_argument("--open", action="store_true", help="Automatically open in browser")
     args = parser.parse_args()
     start_ui_server(host=args.host, port=args.port, open_browser=args.open)
+

@@ -283,7 +283,9 @@ def fetch_or_read_content(target: str) -> Tuple[bytes, str]:
         )
         try:
             with urllib.request.urlopen(req, timeout=12) as response:  # nosec B310
-                body = response.read()
+                body = response.read(8 * 1024 * 1024 + 1)
+                if len(body) > 8 * 1024 * 1024:
+                    raise RuntimeError("Response too large (max 8 MiB)")
                 content_type = response.headers.get("Content-Type", "")
                 return body, content_type
         except urllib.error.HTTPError as e:
