@@ -270,7 +270,7 @@ class TestSSLEngine:
             "version": 3,
             "serialNumber": "0123456789ABCDEF",
             "notBefore": "Jan  1 00:00:00 2026 GMT",
-            "notAfter": "Dec 31 23:59:59 2026 GMT",
+            "notAfter": "Dec 31 23:59:59 2027 GMT",
             "subjectAltName": (("DNS", "test.example.com"), ("DNS", "*.example.com")),
             "OCSP": ("http://ocsp.digicert.com",),
         }

@@ -237,7 +237,7 @@ class TestInspectTLSAndCert:
             "subject": ((("commonName", "test-live.com"),),),
             "issuer": ((("organizationName", "Test CA"),),),
             "notBefore": "Jan  1 00:00:00 2025 GMT",
-            "notAfter": "Dec 31 23:59:59 2026 GMT",
+            "notAfter": "Dec 31 23:59:59 2027 GMT",
             "subjectAltName": (("DNS", "test-live.com"), ("DNS", "www.test-live.com")),
             "serialNumber": "1234567890ABCDEF",
             "version": 3,
