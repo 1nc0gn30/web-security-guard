@@ -963,6 +963,7 @@
       <button class="btn btn-tonal btn-sm" id="themeToggleBtn" onclick="toggleLightDarkTheme()">☀️ Light Mode</button>
       <button class="btn btn-tonal btn-sm" onclick="switchTab('tab-mcp')">◈ MCP Server</button>
       <button class="btn btn-primary btn-sm" onclick="exportHardeningBundle()">⚡ Export Hardening (.JSON)</button>
+      <button class="btn btn-tonal btn-sm" id="btn-copy-view" type="button" title="Copy shareable view link">⧉ Copy View Link</button>
     </div>
   </header>
 
@@ -1859,6 +1860,7 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
   </footer>
 
   <!-- Interactive JavaScript Engine (100% Client-Side Sovereign Execution) -->
+  <script src="guard_share.js"></script>
   <script>
     // State Store
     let currentAuditData = null;
@@ -2681,7 +2683,65 @@ print(f"Contrast Ratio: {contrast['ratio_formatted']}, AA Normal: {contrast['wca
       loadMcpConfigs();
       inspectSSL();
       showExportFile('nextjs');
+      wireGuardShareButton();
+      try { applyGuardViewFromURL(); } catch (e) { /* default auditor tab already loaded */ }
     });
+
+    // Shareable view links (?tab=&target=). Prefill only — never runs an audit.
+    function currentGuardTab() {
+      const el = document.querySelector('.tab-content.active');
+      return (el && el.id) || 'tab-auditor';
+    }
+    function buildGuardLink() {
+      const q = (typeof GuardShare !== 'undefined') ? GuardShare.buildGuardQuery({
+        tab: currentGuardTab(),
+        target: (document.getElementById('audit-url-input') || {}).value
+      }) : '';
+      return window.location.origin + window.location.pathname + q;
+    }
+    function applyGuardViewFromURL() {
+      if (window.__guardViewConsumed || typeof GuardShare === 'undefined') return;
+      window.__guardViewConsumed = true;
+      const v = GuardShare.parseGuardView(window.location.search || '');
+      if (!v) return;
+      if (v.tab) switchTab(v.tab);
+      if (v.target) {
+        const inp = document.getElementById('audit-url-input');
+        if (inp) inp.value = v.target;
+      }
+    }
+    function fallbackCopyGuardLink(link, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = link;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { /* clipboard unavailable; link still built */ }
+      if (done) done();
+    }
+    function wireGuardShareButton() {
+      const btn = document.getElementById('btn-copy-view');
+      if (!btn || btn.__wired) return;
+      btn.__wired = true;
+      btn.addEventListener('click', () => {
+        const link = buildGuardLink();
+        const done = () => {
+          const orig = btn.innerHTML;
+          btn.innerHTML = '✓ View link copied';
+          setTimeout(() => { btn.innerHTML = orig; }, 1600);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyGuardLink(link, done));
+        } else {
+          fallbackCopyGuardLink(link, done);
+        }
+      });
+    }
   </script>
   
 
