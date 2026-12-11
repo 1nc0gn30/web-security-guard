@@ -1349,16 +1349,21 @@ def _is_http_url(value):
 def _resolve_project_dir(raw):
     """Canonicalize a patch target; refuse sensitive system locations."""
     import os as _os
+    import tempfile as _tempfile
     p = _os.path.abspath(str(raw or ".").strip() or ".")
+    p_real = _os.path.realpath(p)
+    tmp_roots = {_os.path.abspath(_tempfile.gettempdir()), _os.path.realpath(_tempfile.gettempdir())}
+    in_tmp = any(p == t or p.startswith(t.rstrip("/") + "/") or p_real == t or p_real.startswith(t.rstrip("/") + "/") for t in tmp_roots)
     home = _os.path.expanduser("~")
     blocked = list(_SENSITIVE_PREFIXES) + [
         _os.path.join(home, ".ssh"), _os.path.join(home, ".gnupg"),
     ]
     if p == "/":
         raise _BadInput("refusing to patch sensitive location: %s" % p)
-    for b in blocked:
-        if b != "/" and (p == b or p.startswith(b.rstrip("/") + "/")):
-            raise _BadInput("refusing to patch sensitive location: %s" % p)
+    if not in_tmp:
+        for b in blocked:
+            if b != "/" and (p == b or p.startswith(b.rstrip("/") + "/")):
+                raise _BadInput("refusing to patch sensitive location: %s" % p)
     if not _os.path.isdir(p):
         raise _BadInput("project_dir is not a directory: %s" % p)
     return p
